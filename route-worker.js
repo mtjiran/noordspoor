@@ -1,4 +1,4 @@
-import { Graph, plan, readGzip } from './router.js';
+import { Graph, plan, readGzip } from './router.js?v=1.2.0';
 
 const network = readGzip('./data/netwerk.bin').then(data => {
   const graph = new Graph(data);

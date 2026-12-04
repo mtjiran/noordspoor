@@ -22,4 +22,4 @@ https://download.geofabrik.de/europe/netherlands/drenthe/index.html
 Friesland
 https://download.geofabrik.de/europe/netherlands/friesland/index.html
 
-De conversie naar de regionale fietskaart staat in Broncode/tools/build-map.js.
+De conversie naar de regionale fietskaart staat in Broncode/tools/build-map.mjs.

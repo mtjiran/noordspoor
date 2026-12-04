@@ -1,4 +1,4 @@
-import { distance } from './router.js';
+import { distance } from './router.js?v=1.2.0';
 
 export function withinMap(point, bounds) {
   return point.lon >= bounds[0] && point.lat >= bounds[1] && point.lon <= bounds[2] && point.lat <= bounds[3];

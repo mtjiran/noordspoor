@@ -1,4 +1,4 @@
-import { unpackData } from './data-pack.js';
+import { unpackData } from './data-pack.js?v=1.2.0';
 const METERS_PER_DEGREE = 111195;
 const GRID_SIZE = 650;
 const SCALE = 1e6;
@@ -7,6 +7,8 @@ const PROFILES = {
   mixed: [1.00, 0.83, 1.20, 1.26],
   road: [0.83, 2.45, 3.42, 1.54],
 };
+const GRAVEL_EXPLORATION = [2.4, 0.54, 1.30, 2.12];
+const GRAVEL_CELL = 1450;
 
 export const SURFACES = ['Verhard', 'Gravel & schelpen', 'Overig onverhard', 'Onbekend'];
 export const surfaceColors = ['#316c59', '#b86b3f', '#d2a452', '#969d94'];
@@ -157,6 +159,8 @@ export class Graph {
 
   cell(x, y) { return x * 20000 + y; }
 
+  separation(a, b) { return Math.hypot(this.x[a] - this.x[b], this.y[a] - this.y[b]); }
+
   point(vertex) {
     const at = this.vertexPoints[vertex] * 2;
     return { lon: this.coords[at] / SCALE, lat: this.coords[at + 1] / SCALE };
@@ -186,7 +190,8 @@ export class Graph {
   }
 
   weights(input, variant = 0) {
-    const surface = PROFILES[input.profile] || PROFILES.mixed;
+    const explore = variant > 0 && input.profile === 'gravel';
+    const surface = explore ? GRAVEL_EXPLORATION : PROFILES[input.profile] || PROFILES.mixed;
     return Float32Array.from(this.edges, edge => {
       if (input.avoidSand && edge.rough) return Infinity;
       let w = surface[edge.surface];
@@ -194,7 +199,7 @@ export class Graph {
       else if (edge.cls === 4) w += input.quiet ? 0.42 : 0.15;
       else if (edge.cls === 1) w -= 0.04;
       if (edge.rough) w += 0.80;
-      if (variant && edge.surface === 1) w -= 0.075 * variant;
+      if (variant && !explore && edge.surface === 1) w -= 0.075 * variant;
       return w * edge.length;
     });
   }
@@ -250,8 +255,7 @@ export class Graph {
         const from = points[previous.at], to = points[i];
         // A sample from a freehand stroke can land on the wrong side of an obstacle.
         // Cap the search around optional samples so they cannot force a major detour.
-        const span = Math.hypot(this.x[from] - this.x[to], this.y[from] - this.y[to]);
-        const budget = hints?.[i] || hints?.[previous.at] ? 560 + 4.6 * span : Infinity;
+        const budget = hints?.[i] || hints?.[previous.at] ? 560 + 4.6 * this.separation(from, to) : Infinity;
         leg = this.shortest(from, to, weights, used, repeat, bias, budget);
         if (leg || hints?.[i]) break;
         if (!hints?.[previous.at]) return null;
@@ -313,7 +317,7 @@ export class Graph {
       length: candidate.length, repeated: candidate.repeated,
       totals: candidate.totals, profile: input.profile, mode: input.mode,
       target: input.mode === 'loop' ? input.target : null,
-      label: rank === 0 ? 'Beste match' : candidate.title || 'Alternatief',
+      label: candidate.label || (rank === 0 ? 'Beste match' : candidate.title || 'Alternatief'),
       date: this.date,
     };
   }
@@ -325,9 +329,134 @@ function estimate(candidate, input) {
   const [paved, gravel, other, unknown] = candidate.totals.map(value => value / candidate.length);
   const straight = input.mode === 'point';
   const deviation = straight ? 0.0 : Math.abs(candidate.length - input.target * 1000) / (input.target * 1000);
-  const terrain = input.profile === 'gravel' ? paved * 0.5 - gravel * 0.95 - other * 0.30
+  const terrain = input.profile === 'gravel' ? paved * 0.5 - gravel * 1.27 - other * 0.30
     : input.profile === 'road' ? gravel * 1.45 + other * 2.0 : other * 0.20 - gravel * 0.32;
   return deviation * 4.2 + candidate.repeated / candidate.length * 4.8 + terrain + unknown * 0.32;
+}
+
+function gravelZones(graph, start, avoidSand) {
+  const component = graph.component[start];
+  const cells = new Map(), connection = new Float32Array(graph.x.length);
+  for (const edge of graph.edges) {
+    const { a, b, length } = edge;
+    if (edge.surface !== 1 || (avoidSand && edge.rough) || graph.component[a] !== component) continue;
+    const x = Math.floor((graph.x[a] + graph.x[b]) / (2 * GRAVEL_CELL));
+    const y = Math.floor((graph.y[a] + graph.y[b]) / (2 * GRAVEL_CELL));
+    const key = graph.cell(x,y);
+    if (!cells.has(key)) cells.set(key, { key, x, y, length: 0, nodes: new Set() });
+    const cell = cells.get(key);
+    cell.length += length;
+    cell.nodes.add(a); cell.nodes.add(b);
+    connection[a] += length; connection[b] += length;
+  }
+  const zones = [];
+  for (const cell of cells.values()) {
+    if (cell.length < 200) continue;
+    const { x, y, nodes, key } = cell;
+    let node = -1, best = Infinity, concentration = cell.length;
+    const centerX = (x + 0.5) * GRAVEL_CELL, centerY = (y + 0.5) * GRAVEL_CELL;
+    for (const id of nodes) {
+      const score = Math.hypot(graph.x[id] - centerX, graph.y[id] - centerY) - connection[id];
+      if (score < best) { node = id; best = score; }
+    }
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        if (dx || dy) concentration += 0.32 * (cells.get(graph.cell(x + dx,y + dy))?.length || 0);
+      }
+    }
+    zones.push({ key, node, concentration });
+  }
+  return zones;
+}
+
+function gravelLoopPairs(graph, zones, start, target) {
+  const close = zones.map(zone => ({ ...zone, span: graph.separation(start, zone.node) }))
+    .filter(zone => zone.span >= Math.min(1700, target * 0.12) && zone.span <= target * 0.48);
+  const pairs = [];
+  for (let i = 0; i < close.length; i++) {
+    const left = close[i];
+    for (let j = i + 1; j < close.length; j++) {
+      const right = close[j], separation = graph.separation(left.node, right.node);
+      if (separation < target * 0.07) continue;
+      const estimate = (left.span + right.span + separation) * 1.30;
+      const error = Math.abs(estimate - target);
+      if (error <= target * 0.18) {
+        pairs.push({ left, right, score: 0.67 * error - left.concentration - right.concentration });
+      }
+    }
+  }
+  pairs.sort((a,b) => a.score - b.score);
+  const used = new Map(), selected = [];
+  const limit = target < 95000 ? 24 : 14;
+  for (const { left, right } of pairs) {
+    const l = used.get(left.key) || 0, r = used.get(right.key) || 0;
+    if (l >= 3 || r >= 3) continue;
+    selected.push([start, left.node, right.node, start]);
+    used.set(left.key, l + 1); used.set(right.key, r + 1);
+    if (selected.length >= limit) break;
+  }
+  return selected;
+}
+
+function gravelDetours(graph, zones, required, length, target, followSketch = false) {
+  const options = [];
+  const fixed = new Set(required);
+  const allowance = Math.max(1000, (target - length) + target * 0.12);
+  for (let at = 1; at < required.length; at++) {
+    const from = required[at - 1], to = required[at], direct = graph.separation(from,to);
+    if (followSketch && direct < 1700) continue;
+    for (const { node, concentration } of zones) {
+      if (fixed.has(node)) continue;
+      const approach = graph.separation(from,node), departure = graph.separation(node,to);
+      const extra = (approach + departure - direct) * 1.25;
+      if (extra > allowance || Math.min(approach, departure) < 280) continue;
+      if (followSketch && extra > Math.min(1400, direct * 0.26)) continue;
+      const score = 0.64 * Math.abs(length + extra - target) - concentration;
+      options.push({ at, node, score });
+    }
+  }
+  options.sort((a,b) => a.score - b.score);
+  const selected = [], used = new Set();
+  for (const { at, node } of options) {
+    if (used.has(node)) continue;
+    selected.push({ at, points: [...required.slice(0,at), node, ...required.slice(at)] });
+    used.add(node);
+    if (selected.length >= 7) break;
+  }
+  return selected;
+}
+
+function upgradesGravel(candidate, base, extraDistance) {
+  return candidate.length <= base.length + extraDistance &&
+    candidate.totals[1] >= base.totals[1] + Math.max(500, base.length * 0.017) &&
+    candidate.totals[1] / candidate.length >= base.totals[1] / base.length + 0.018 &&
+    candidate.repeated <= base.repeated + Math.max(350, candidate.length * 0.035);
+}
+
+function chooseRoutes(graph, candidates, input) {
+  candidates.sort((a,b) => a.score - b.score);
+  const best = candidates[0], selected = [best];
+  const loopTarget = input.mode === 'loop' ? input.target * 1000 : null;
+  if (input.profile === 'gravel') {
+    const target = loopTarget || best.length;
+    const gain = candidates.slice(1).filter(candidate =>
+      (input.mode !== 'loop' || Math.abs(candidate.length - target) <= Math.max(Math.abs(best.length - target), target * 0.14)) &&
+      upgradesGravel(candidate, best, Math.max(850, target * (input.mode === 'loop' ? 0.14 : 0.25))) &&
+      graph.compare(candidate,best) < 0.94);
+    if (gain.length) {
+      gain.sort((a,b) => b.totals[1] - a.totals[1] || a.score - b.score);
+      gain[0].label = 'Meer gravel';
+      selected.push(gain[0]);
+    }
+  }
+  for (const candidate of candidates.slice(1)) {
+    if (selected.includes(candidate) || candidate.length > best.length * (input.mode === 'point' ? 1.65 : 1.85)) continue;
+    if (loopTarget && input.profile === 'gravel' &&
+        Math.abs(candidate.length - loopTarget) > Math.max(loopTarget * 0.20, Math.abs(best.length - loopTarget) + loopTarget * 0.08)) continue;
+    if (selected.every(chosen => graph.compare(candidate, chosen) < (input.mode === 'point' ? 0.91 : 0.75))) selected.push(candidate);
+    if (selected.length >= 3) break;
+  }
+  return selected;
 }
 
 function planDrawing(graph, input, progress) {
@@ -357,23 +486,53 @@ function planDrawing(graph, input, progress) {
   const ids = snapped.map(point => point.id);
   if (input.draw.closed) ids.push(first.id);
   progress(0.35);
-  const candidate = graph.connect(ids, weights, { repeat: 0.14, hints: snapped.map(point => point.soft) });
+  const options = { repeat: 0.14, hints: snapped.map(point => point.soft) };
+  const candidate = graph.connect(ids, weights, options);
   if (!candidate) throw Error('De tekenpunten zijn niet allemaal met elkaar verbonden. Verplaats een punt of pas je routevoorkeuren aan.');
-  const visits = candidate.visits.filter(visit => visit.at < snapped.length);
-  const pins = [], anchors = [];
-  for (const { at, index } of visits) {
-    const { lon, lat, offset, key, name, role } = snapped[at];
-    anchors.push({ key, lon, lat, offset: Math.round(offset), index });
-    if (role) pins.push({ name, lon, lat, offset: Math.round(offset), role });
+  const selected = [candidate];
+  if (input.profile === 'gravel') {
+    const surfaceWeights = graph.weights(input, 1);
+    const extraDistance = Math.max(650, candidate.length * 0.23);
+    const choices = [];
+    const add = (points, insertedAt = null) => {
+      const option = graph.connect(points, surfaceWeights, insertedAt === null ? options : { repeat: 0.75 });
+      if (!option || !upgradesGravel(option,candidate,extraDistance)) return;
+      if (insertedAt !== null) {
+        option.visits = option.visits.filter(visit => visit.at !== insertedAt)
+          .map(visit => ({ ...visit, at: visit.at >= insertedAt ? visit.at - 1 : visit.at }));
+      }
+      if (option.visits.length === candidate.visits.length && option.visits.every(({ at }, i) => at === candidate.visits[i].at)) choices.push(option);
+    };
+    add(ids);
+    // Clicked legs can explore nearby gravel while a freehand sketch keeps its sampled line.
+    if (!requested.some(point => point.soft) && ids.some((id,i) => i > 0 && graph.separation(ids[i - 1], id) >= 1700)) {
+      const zones = gravelZones(graph, first.id, input.avoidSand);
+      for (const { at, points } of gravelDetours(graph,zones,ids,candidate.length,candidate.length,true).slice(0,4)) add(points,at);
+    }
+    if (choices.length) {
+      choices.sort((a,b) => b.totals[1] - a.totals[1] || a.length - b.length);
+      choices[0].label = 'Meer gravel';
+      selected.push(choices[0]);
+    }
   }
-  candidate.title = input.draw.closed ? 'Getekende rondrit' : 'Getekende route';
-  const route = graph.materialize(candidate, pins, input, 0);
-  route.displayTitle = candidate.title;
-  route.anchors = anchors;
-  route.closed = !!input.draw.closed;
-  route.skipped = requested.length + 1 - visits.length;
+  const routes = selected.map((choice, rank) => {
+    const visits = choice.visits.filter(visit => visit.at < snapped.length);
+    const pins = [], anchors = [];
+    for (const { at, index } of visits) {
+      const { lon, lat, offset, key, name, role } = snapped[at];
+      anchors.push({ key, lon, lat, offset: Math.round(offset), index });
+      if (role) pins.push({ name, lon, lat, offset: Math.round(offset), role });
+    }
+    choice.title = input.draw.closed ? 'Getekende rondrit' : 'Getekende route';
+    const route = graph.materialize(choice, pins, input, rank);
+    route.displayTitle = choice.title;
+    route.anchors = anchors;
+    route.closed = !!input.draw.closed;
+    route.skipped = requested.length + 1 - visits.length;
+    return route;
+  });
   progress(1);
-  return [route];
+  return routes;
 }
 
 export function plan(graph, input, progress = () => {}) {
@@ -403,6 +562,7 @@ export function plan(graph, input, progress = () => {}) {
   }));
   const ids = snapped.map(point => point.id);
   const weights = graph.weights(input);
+  const gravel = input.profile === 'gravel';
   const candidates = [];
   const add = (points, title, opts, customWeights = weights) => {
     const candidate = graph.connect(points, customWeights, opts);
@@ -417,8 +577,18 @@ export function plan(graph, input, progress = () => {}) {
   if (input.mode === 'point') {
     const base = add(ids, 'Directe fietsroute');
     if (!base) throw Error('Er is met deze instellingen geen doorlopende route tussen de gekozen punten.');
+    const surfaceWeights = input.profile === 'road' ? weights : graph.weights(input, 1);
     add(ids, 'Alternatief via andere paden', { avoid: base.seen, repeat: 0.35, bias: 1 });
-    add(ids, input.profile === 'road' ? 'Rustigere verbinding' : 'Extra onverhard', { avoid: base.seen, repeat: 0.58, bias: 2 }, graph.weights(input, input.profile === 'road' ? 0 : 1));
+    add(ids, 'Andere fietsverbinding', { avoid: base.seen, repeat: 0.58, bias: 2 }, surfaceWeights);
+    if (gravel) {
+      add(ids, 'Via gravelpaden', {}, surfaceWeights);
+      const zones = gravelZones(graph, start.id, input.avoidSand);
+      const detours = gravelDetours(graph, zones, ids, base.length, base.length);
+      for (const [i, { points }] of detours.entries()) {
+        add(points, 'Via gravelpaden', { repeat: 1.4 }, surfaceWeights);
+        progress(0.3 + i / detours.length * 0.65);
+      }
+    }
     for (const candidate of candidates) candidate.score += Math.max(0, candidate.length / base.length - 1) * 0.94;
   } else {
     const closedIds = [...ids, start.id];
@@ -467,17 +637,20 @@ export function plan(graph, input, progress = () => {}) {
       }
       add(closedIds, 'Andere terugweg', { bias: 1, repeat: 3.5 }, graph.weights(input, input.profile === 'road' ? 0 : 1));
     }
+    if (gravel) {
+      const zones = gravelZones(graph, start.id, input.avoidSand);
+      const surfaceWeights = graph.weights(input, 1);
+      const options = base ? gravelDetours(graph, zones, closedIds, base.length, target).map(option => option.points)
+        : gravelLoopPairs(graph, zones, start.id, target);
+      for (const [i, points] of options.entries()) {
+        add(points, 'Rondrit langs gravelpaden', { repeat: 2.8 }, surfaceWeights);
+        progress(0.78 + i / options.length * 0.20);
+      }
+    }
   }
   if (!candidates.length) throw Error('Geen passende rondrit gevonden. Probeer een andere start, afstand of ondergrondvoorkeur.');
-  candidates.sort((a, b) => a.score - b.score);
-  const selected = [candidates[0]];
-  for (const candidate of candidates.slice(1)) {
-    if (candidate.length > candidates[0].length * (input.mode === 'point' ? 1.65 : 1.85)) continue;
-    if (selected.every(chosen => graph.compare(candidate, chosen) < (input.mode === 'point' ? 0.91 : 0.75))) selected.push(candidate);
-    if (selected.length >= 3) break;
-  }
   progress(1);
-  return selected.map((route, rank) => graph.materialize(route, pins, input, rank));
+  return chooseRoutes(graph, candidates, input).map((route, rank) => graph.materialize(route, pins, input, rank));
 }
 
 const xml = value => String(value).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').replace(/[&<>"']/g, symbol => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[symbol]);

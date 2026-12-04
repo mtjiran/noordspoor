@@ -1,6 +1,9 @@
-import { RideMap, drawPreview } from './map.js';
-import { readGzip, makeGpx, distance, SURFACES, surfaceColors } from './router.js';
-import { sampleStroke, withinMap } from './drawing.js';
+import { RideMap, drawPreview } from './map.js?v=1.2.0';
+import { readGzip, distance, SURFACES, surfaceColors } from './router.js?v=1.2.0';
+import { sampleStroke, withinMap } from './drawing.js?v=1.2.0';
+import { indexGravelAreas, nearbyGravel } from './gravel-discovery.js?v=1.2.0';
+import { findRoutePhotos, findCommonsRoutePhotos } from './photos.js?v=1.2.0';
+import { prepareGpx, saveGpx, TRANSFER_TARGETS } from './transfer.js?v=1.2.0';
 
 const icons = {
   brand: '<path d="M4.6 18.7 12.5 5.3h3.1L7.8 18.7Z" fill="currentColor" stroke="none"/><path d="m11 18.7 5.9-10.2H20l-5.8 10.2Z" fill="#b9d1b6" stroke="none"/><path d="m17.1 18.7 2.4-4.1h2.8l-2.4 4.1Z" fill="#db9a62" stroke="none"/>',
@@ -38,6 +41,8 @@ const icons = {
   redo: '<path d="m15 5 5 5-5 5m5-5H10a5.5 5.5 0 0 0 0 11"/>',
   reverse: '<path d="M4 7h15m-4-4 4 4-4 4M20 17H5m4-4-4 4 4 4"/>',
   hand: '<path d="M8 13V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v5c0 4.5-2.8 7-6.1 7h-1.6c-2.3 0-3.5-1.5-4.8-3.5L4 13.2a1.6 1.6 0 0 1 2.4-2z"/>',
+  photo: '<path d="M4.5 5.5h15v13h-15zM4.5 15l4-4 3.2 3.3 2.7-2.6 5.1 5.3"/><circle cx="15.8" cy="8.7" r="1"/>',
+  outbound: '<path d="M12 5h7v7m0-7-8 8m5 1v5H5V8h5"/>',
 };
 
 const $ = query => document.querySelector(query);
@@ -73,7 +78,8 @@ function freshForm() {
 
 const freshDrawing = () => ({ start: null, points: [], closed: false });
 
-const prefs = { speed: 23, avoidSand: true, layer: 'bike', ...stored('preferences', {}) };
+const prefs = { speed: 23, avoidSand: true, layer: 'surface', ...stored('preferences', {}) };
+if (prefs.layerVersion !== 2) { prefs.layer = 'surface'; prefs.layerVersion = 2; }
 if (!(Number.isFinite(prefs.speed) && prefs.speed >= 10 && prefs.speed <= 42)) prefs.speed = 23;
 const storedRoutes = stored('rides', []);
 const state = {
@@ -88,6 +94,8 @@ const pickBanner = $('#pick-banner');
 const mapPopup = $('#map-popup');
 let networkStats, searchData, searchPromise, toastTimer, lastScale;
 let running = null, previewMaps = [], drawTimer, queuedPlan;
+let gravelAreas;
+let gallery = { route: null, photos: [], expanded: false, state: 'idle' };
 for (const node of $$('[data-icon]')) node.innerHTML = svg(node.dataset.icon);
 
 const map = new RideMap(canvas, {
@@ -133,7 +141,7 @@ function setView(view) {
     if (button.dataset.view === view) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  if (view === 'discover') renderPresets();
+  if (view === 'discover') renderDiscovery();
   if (view === 'library') renderLibrary();
 }
 
@@ -146,7 +154,7 @@ function invalidate(replan = true) {
   clearTimeout(drawTimer);
   queuedPlan = null;
   state.routes = []; state.selected = 0;
-  map.highlight = null;
+  map.highlight = null; map.focusLocation = null;
   status();
   renderResult();
   updatePins();
@@ -537,8 +545,7 @@ function placeAt(point) {
 function openMapMenu(title, actions, x, y) {
   mapPopup.innerHTML = `<strong>${esc(title)}</strong>${actions.map(([label,mark]) => `<button type="button">${icon(mark)} ${esc(label)}</button>`).join('')}`;
   mapPopup.hidden = false;
-  const bottom = result.hidden ? 26 : result.offsetHeight + 40;
-  const maxY = Math.max(10, map.height - bottom - mapPopup.offsetHeight - 8);
+  const maxY = Math.max(10, map.height - mapPopup.offsetHeight - 16);
   mapPopup.style.left = `${Math.max(8, Math.min(map.width - mapPopup.offsetWidth - 8, x + 12))}px`;
   mapPopup.style.top = `${Math.min(maxY, Math.max(10,y - 14))}px`;
   [...mapPopup.querySelectorAll('button')].forEach((button,i) => button.addEventListener('click', () => {
@@ -651,11 +658,11 @@ function planDrawingSoon() {
   drawTimer = setTimeout(() => generate({ automatic: true }), 135);
 }
 
-const worker = new Worker('./route-worker.js', { type: 'module' });
+const worker = new Worker('./route-worker.js?v=1.2.0', { type: 'module' });
 worker.addEventListener('message', ({ data }) => {
   if (data.type === 'ready') {
     state.workerReady = true; networkStats = data; updateGenerate();
-    if (state.view === 'discover') renderPresets();
+    if (state.view === 'discover') renderDiscovery();
     startDefault(); planDrawingSoon(); return;
   }
   if (data.type === 'load-error') { loadError(data.message); return; }
@@ -710,7 +717,9 @@ function startDefault() {
 
 function loadError(text) {
   state.workerReady = false; running = null; updateGenerate();
-  const message = 'Kaartbestand kan niet worden geopend. Pak Noordspoor opnieuw volledig uit.';
+  const message = window.chrome?.webview
+    ? 'Kaartbestand kan niet worden geopend. Pak Noordspoor opnieuw volledig uit.'
+    : 'De fietskaart kon niet worden geladen. Vernieuw de pagina om opnieuw te proberen.';
   status(message);
   $('#map-loading').textContent = message;
   $('#map-loading').hidden = false;
@@ -724,11 +733,139 @@ function ridingTime(route) {
   return hours ? `${hours}u ${String(remaining).padStart(2,'0')}` : `${Math.max(1,remaining)} min`;
 }
 
-function fitMap() { map.fit(state.routes[state.selected], result.hidden ? 52 : result.offsetHeight + 40); }
+function fitMap() {
+  map.resize();
+  map.fit(state.routes[state.selected], 34);
+}
+
+function updateGravelLens(route = state.routes[state.selected]) {
+  const toggle = $('#gravel-lens-toggle');
+  if (toggle) toggle.setAttribute('aria-pressed', prefs.layer === 'surface');
+  const field = $('#gravel-lens-status');
+  if (field) field.textContent = route
+    ? `${km(route.totals[1])} km bekend gravel in je voorstel`
+    : 'Gemarkeerde gravelpaden uit de fietskaart';
+}
+
+function syncGallery(route) {
+  if (gallery.route === route) return;
+  gallery.abort?.abort();
+  gallery = {
+    route,
+    photos: route ? findRoutePhotos(route, { maxDistance: 900, limit: 6 }) : [],
+    expanded: Boolean(route && gallery.expanded && route.mode !== 'draw'),
+    state: 'idle',
+  };
+}
+
+function photoUrl(value, image = false) {
+  if (image && /^\.\/photos\/[\w.-]+$/.test(value || '')) return value;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    if (image && !['upload.wikimedia.org','thumb.wikimedia.org','commons.wikimedia.org'].includes(url.hostname)) return '';
+    return url.href;
+  } catch { return ''; }
+}
+
+function markLocation(location, kind, zoom) {
+  map.focusLocation = { lon: location.lon, lat: location.lat, kind };
+  map.center(location, zoom);
+}
+
+function openRoutePhoto(photo) {
+  const image = photoUrl(photo.thumb, true);
+  const source = photoUrl(photo.sourceUrl);
+  const license = photoUrl(photo.licenseUrl);
+  showModal(photo.title, `<figure class="photo-detail">
+    ${image ? `<img src="${esc(image)}" referrerpolicy="no-referrer" alt="${esc(photo.title)}">` : ''}
+    <figcaption>${esc(photo.credit || 'Wikimedia Commons')}${license ? ` · <a href="${esc(license)}" target="_blank" rel="noopener noreferrer">${esc(photo.license || 'Licentie')}</a>` : ` · ${esc(photo.license || '')}`}</figcaption>
+  </figure>
+  <div class="dialog-actions">
+    ${source ? `<a class="quiet-button" href="${esc(source)}" target="_blank" rel="noopener noreferrer">${icon('outbound')} Fotobron</a>` : ''}
+    <button id="photo-on-map" class="primary" type="button">${icon('pin')} Op kaart</button>
+  </div>`);
+  $('#photo-on-map').addEventListener('click', () => {
+    modal.close();
+    markLocation(photo, 'photo', Math.min(map.mpp, 10));
+  });
+}
+
+function routePhotoLabel() {
+  return gallery.photos.length ? `Onderweg · ${gallery.photos.length} ${gallery.photos.length === 1 ? 'foto' : 'foto’s'}` : 'Foto’s onderweg';
+}
+
+function drawPhotoGallery() {
+  const panel = $('#route-places');
+  if (!panel) return;
+  const button = result.querySelector('[data-photos-toggle]');
+  button?.setAttribute('aria-expanded', gallery.expanded);
+  const label = button?.querySelector('span');
+  if (label) label.textContent = routePhotoLabel();
+  panel.hidden = !gallery.expanded;
+  if (!gallery.expanded) return;
+  const { photos, state: phase } = gallery;
+  const cards = photos.map((photo, i) => {
+    const image = photoUrl(photo.thumb,true);
+    const position = `${km(photo.distanceAlong)} km vanaf start`;
+    const offset = photo.distanceFrom <= 90 ? 'langs de route' : `${integer(photo.distanceFrom)} m van de route`;
+    return `<button type="button" class="route-photo-card" data-photo="${i}" aria-label="Foto van ${esc(photo.title)} bekijken">
+      <span class="route-photo-image">
+        ${image ? `<img src="${esc(image)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="">` : ''}
+        <span class="photo-fallback" aria-hidden="true">${icon('photo')}</span>
+      </span>
+      <span class="route-photo-info"><strong>${esc(photo.title)}</strong><small>${position} · ${offset}</small></span>
+    </button>`;
+  }).join('');
+  const message = phase === 'error' ? 'Wikimedia Commons is op dit moment onbereikbaar. Je kunt later opnieuw zoeken.'
+    : phase === 'ready' && !photos.length ? 'Er zijn geen foto’s gevonden dicht bij deze rit.'
+      : !photos.length && phase !== 'loading' ? 'Zoek openbare foto’s dicht bij de route.'
+        : '';
+  panel.innerHTML = `<div class="route-places-head"><div><h3 id="route-places-title">Onderweg</h3><span>Foto’s van Wikimedia Commons</span></div>
+    ${phase !== 'ready' ? `<button type="button" class="quiet-button" data-more-photos ${phase === 'loading' ? 'disabled' : ''}>${phase === 'loading' ? 'Foto’s zoeken…' : photos.length ? 'Meer foto’s zoeken' : 'Zoek routefoto’s'}</button>` : ''}
+    </div>${message ? `<p class="route-places-note" role="status">${esc(message)}</p>` : ''}
+    <div class="route-place-grid">${cards}</div>`;
+  for (const card of panel.querySelectorAll('[data-photo]')) {
+    const image = card.querySelector('img');
+    if (image) {
+      const failed = () => { card.classList.add('photo-image-failed'); image.hidden = true; };
+      image.addEventListener('error', failed, { once: true });
+      if (image.complete && !image.naturalWidth) failed();
+    }
+    card.addEventListener('click', () => openRoutePhoto(photos[Number(card.dataset.photo)]));
+  }
+  panel.querySelector('[data-more-photos]')?.addEventListener('click', loadMoreRoutePhotos);
+}
+
+async function loadMoreRoutePhotos() {
+  if (!gallery.route || gallery.state === 'loading') return;
+  const active = gallery;
+  active.abort = new AbortController();
+  active.state = 'loading';
+  drawPhotoGallery();
+  try {
+    const results = await findCommonsRoutePhotos(active.route, { signal: active.abort.signal, exclude: active.photos });
+    if (gallery !== active) return;
+    const unique = new Map(active.photos.map(photo => [photo.sourceUrl,photo]));
+    for (const photo of results) if (!unique.has(photo.sourceUrl)) unique.set(photo.sourceUrl,photo);
+    active.photos = [...unique.values()].sort((a,b) => a.distanceAlong - b.distanceAlong).slice(0,12);
+    active.state = 'ready';
+  } catch (error) {
+    if (gallery !== active || error?.name === 'AbortError') return;
+    active.state = 'error';
+  } finally {
+    if (gallery === active) {
+      active.abort = null;
+      drawPhotoGallery();
+    }
+  }
+}
 
 function renderResult() {
   const route = state.routes[state.selected];
   map.routes = state.routes; map.selected = state.selected; map.request();
+  syncGallery(route || null);
+  updateGravelLens(route);
   result.hidden = !route;
   if (!route) { result.replaceChildren(); return; }
   const parts = route.totals.map(value => value / route.length * 100);
@@ -744,24 +881,36 @@ function renderResult() {
   if (maxOffset > 105) alerts.push(`Een routepunt is maximaal ${integer(maxOffset)} m verschoven naar een fietspad`);
   if (route.skipped) alerts.push(`${route.skipped} schetspunt${route.skipped === 1 ? '' : 'en'} zonder aansluiting op het fietsnetwerk`);
   if (route.repeated / route.length > 0.14 && route.mode === 'loop') alerts.push('Deze route gebruikt enkele paden in beide richtingen');
-  const buttons = state.routes.length > 1 ? `<div class="route-options" role="group" aria-label="Routevoorstellen">${state.routes.map((choice, i) => `<button type="button" data-route="${i}" aria-pressed="${i === state.selected}"><span class="route-dot"></span><span>${esc(choice.label)}</span><strong>${km(choice.length)} km</strong></button>`).join('')}</div>` : '';
+  const buttons = state.routes.length > 1 ? `<div class="route-options" role="group" aria-label="Routevoorstellen">${state.routes.map((choice, i) => `<button type="button" data-route="${i}" aria-pressed="${i === state.selected}"><span class="route-dot"></span><span class="route-option-meta"><strong>${esc(choice.label)}</strong><small>${km(choice.length)} km</small></span><span class="route-option-surface">${km(choice.totals[1])} km gravel</span></button>`).join('')}</div>` : '';
   result.innerHTML = `${buttons}<div class="result-inner">
-    <div class="route-title-row"><div><h2>${esc(title)}</h2><p class="route-place" title="${esc(sub)}">${esc(sub)}</p></div><div class="route-actions"><button type="button" class="quiet-button" data-save aria-label="${isSaved ? 'Route opgeslagen' : 'Route opslaan'}">${icon(isSaved ? 'saved' : 'bookmark')}<span class="button-label optional">${isSaved ? 'Opgeslagen' : 'Opslaan'}</span></button><button type="button" class="primary" data-export>${icon('download')} GPX</button></div></div>
+    <div class="route-title-row"><div><h2>${esc(title)}</h2><p class="route-place" title="${esc(sub)}">${esc(sub)}</p></div>
+      <div class="route-actions">
+        <button type="button" class="quiet-button" data-save aria-label="${isSaved ? 'Route opgeslagen' : 'Route opslaan'}">${icon(isSaved ? 'saved' : 'bookmark')}<span class="button-label optional">${isSaved ? 'Opgeslagen' : 'Opslaan'}</span></button>
+        <button type="button" class="quiet-button transfer-button" data-transfer="komoot">${icon('outbound')} Naar Komoot</button>
+        <button type="button" class="quiet-button transfer-button" data-transfer="strava">${icon('outbound')} Naar Strava</button>
+        <button type="button" class="quiet-button" data-export>${icon('download')} GPX</button>
+      </div>
+    </div>
     <div class="result-data">
       <div class="metrics">
         <div class="metric"><strong>${km(route.length)} km</strong><span>Afstand</span></div>
         <div class="metric" title="Geschatte rijtijd op basis van je ingestelde tempo en de ondergrond"><strong>${ridingTime(route)}</strong><span>Rijtijd, geschat</span></div>
-        <div class="metric"><strong>${integer(parts[1] + parts[2])}%</strong><span>Onverhard</span></div>
+        <div class="metric gravel-metric"><strong>${integer(parts[1])}%</strong><span>Bekend gravel</span></div>
       </div>
       <div class="terrain-summary" aria-label="Ondergrond">
         <div class="terrain-strip" aria-hidden="true">${parts.map((p,i) => p > 0 ? `<span style="width:${p}%;background:${surfaceColors[i]}"></span>` : '').join('')}</div>
         <div class="terrain-legend">${parts.map((p,i) => `<button type="button" class="legend-item" data-surface="${i}" title="${esc(SURFACES[i])} markeren op de kaart" aria-pressed="${map.highlight === i}">${i === 3 && p === 0 ? '' : `<i style="background:${surfaceColors[i]}"></i>${terrainLabels[i]} <strong>${km(route.totals[i])} km</strong>`}</button>`).join('')}</div>
       </div>
     </div>
+    <div class="route-extras">
+      <button type="button" class="quiet-button" data-photos-toggle aria-controls="route-places" aria-expanded="${gallery.expanded}">${icon('photo')}<span>${routePhotoLabel()}</span>${icon('down')}</button>
+    </div>
+    <section class="route-places" id="route-places" aria-labelledby="route-places-title" hidden></section>
     ${alerts.length ? `<p class="route-notice">${esc(alerts.join(' · '))}</p>` : ''}
   </div>`;
   for (const button of result.querySelectorAll('[data-route]')) button.addEventListener('click', () => {
-    state.selected = Number(button.dataset.route); map.highlight = null; renderResult(); fitMap();
+    state.selected = Number(button.dataset.route); map.highlight = null; map.focusLocation = null;
+    renderResult(); updatePins(); fitMap();
     result.querySelector(`[data-route="${state.selected}"]`)?.focus({ preventScroll: true });
   });
   for (const button of result.querySelectorAll('[data-surface]')) {
@@ -775,20 +924,40 @@ function renderResult() {
   }
   result.querySelector('[data-save]').addEventListener('click', () => isSaved ? setView('library') : saveRoute(route));
   result.querySelector('[data-export]').addEventListener('click', () => exportRoute(route));
+  for (const button of result.querySelectorAll('[data-transfer]')) {
+    button.addEventListener('click', () => openTransfer(route, button.dataset.transfer));
+  }
+  result.querySelector('[data-photos-toggle]').addEventListener('click', () => {
+    gallery.expanded = !gallery.expanded;
+    drawPhotoGallery();
+    map.resize();
+  });
+  drawPhotoGallery();
 }
 
 function exportRoute(route) {
-  const data = makeGpx(route);
-  const name = normalized(route.name).replace(/[^a-z0-9 ]/g,'').trim().replace(/ +/g,'-').slice(0,96) || 'noordspoor-route';
-  if (window.chrome?.webview) {
-    window.chrome.webview.postMessage({ type: 'export-gpx', name: name + '.gpx', data });
-    return;
-  }
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([data], { type: 'application/gpx+xml' }));
-  link.download = name + '.gpx'; document.body.append(link); link.click(); link.remove();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1500);
-  notify('GPX-bestand geëxporteerd.');
+  if (saveGpx(prepareGpx(route)) === 'download-requested') notify('GPX-download gestart.');
+}
+
+function openTransfer(route, platform) {
+  const destination = TRANSFER_TARGETS[platform];
+  if (!destination) return;
+  const file = prepareGpx(route);
+  showModal('Naar ' + destination.name, `
+    <p>Bewaar je GPX en importeer het bestand als route bij ${esc(destination.name)}.</p>
+    <p>${esc(destination.steps)}</p>
+    <p class="handoff-note">${esc(destination.requirement)}</p>
+    <div id="handoff-status" class="handoff-status" role="status"></div>
+    <div class="dialog-actions">
+      <button id="handoff-download" class="quiet-button" type="button">${icon('download')} GPX opslaan</button>
+      <a class="primary" href="${esc(destination.url)}" target="_blank" rel="noopener noreferrer">Open ${esc(destination.name)} ${icon('outbound')}</a>
+    </div>`);
+  $('#handoff-download').addEventListener('click', () => {
+    const outcome = saveGpx(file);
+    $('#handoff-status').textContent = outcome === 'save-dialog'
+      ? 'Kies de map waarin je het GPX-bestand wilt opslaan.'
+      : `Kies ${file.name} bij het importeren.`;
+  });
 }
 
 window.chrome?.webview?.addEventListener('message', ({ data }) => {
@@ -874,6 +1043,53 @@ function presetPoint(spot) {
   return { name, lat: actual ? actual[1] / 1e6 : lat, lon: actual ? actual[0] / 1e6 : lon };
 }
 
+function renderGravelSpots() {
+  const target = $('#gravel-spots');
+  if (!target) return;
+  if (!state.mapReady) {
+    target.innerHTML = '<p class="location-note">Gravelpaden laden…</p>';
+    return;
+  }
+  gravelAreas ??= indexGravelAreas(map.data);
+  const origin = getPoint('start') || startingPoint;
+  const candidates = nearbyGravel(gravelAreas, origin);
+  if (!candidates.length) {
+    target.innerHTML = '<p class="location-note">Binnen 36 km zijn geen grotere groepen bekende gravelpaden gevonden.</p>';
+    return;
+  }
+  target.innerHTML = candidates.map((spot, index) => `
+    <article class="gravel-spot">
+      <div class="spot-kicker">${icon('gravel')}<strong>${km(spot.gravel)} km gravel in dit gebied</strong></div>
+      <div class="gravel-spot-copy"><h3>${esc(spot.name)}</h3><span>${km(spot.distanceFromStart)} km hemelsbreed vanaf je start</span></div>
+      <div class="gravel-spot-actions">
+        <button class="quiet-button" type="button" data-spot-map="${index}">${icon('pin')} Op kaart</button>
+        <button class="secondary" type="button" data-spot-via="${index}">${icon('plus')} Als via-punt</button>
+      </div>
+    </article>`).join('');
+  for (const button of target.querySelectorAll('[data-spot-map]')) {
+    button.addEventListener('click', () => {
+      const spot = candidates[Number(button.dataset.spotMap)];
+      setLayer('surface');
+      markLocation(spot, 'gravel', 8);
+    });
+  }
+  for (const button of target.querySelectorAll('[data-spot-via]')) {
+    button.addEventListener('click', () => {
+      const spot = candidates[Number(button.dataset.spotVia)];
+      setView('planner');
+      addStop({ name: spot.road ? `${spot.road} · ${spot.name}` : spot.name, lon: spot.lon, lat: spot.lat }, false);
+      setLayer('surface');
+      markLocation(spot, 'gravel', Math.min(map.mpp, 25));
+      notify('Het gravelgebied is toegevoegd als via-punt.');
+    });
+  }
+}
+
+function renderDiscovery() {
+  renderGravelSpots();
+  renderPresets();
+}
+
 function renderPresets() {
   for (const preview of previewMaps) preview.observer.disconnect();
   previewMaps = [];
@@ -900,7 +1116,7 @@ function openAbout() {
   const date = map.data?.date && new Date(map.data.date + 'T12:00:00Z').toLocaleDateString('nl-NL', { day: 'numeric', month: 'long', year: 'numeric' });
   showModal('Regionale fietskaart', `<p><strong>Groningen en omgeving</strong></p><p>Plan in Groningen, het noorden van Drenthe en het oosten van Friesland. ${date ? `Kaartpeildatum ${esc(date)}.` : ''} ${networkStats ? `Het fietsnetwerk bevat ${integer(networkStats.links)} verbindingen.` : ''}</p>
   <p>De routeplanner gebruikt fiets- en ondergrondgegevens uit OpenStreetMap. Tijdelijke afsluitingen en de actuele staat van een pad kunnen afwijken. Volg de verkeersborden ter plaatse.</p>
-  <p>Noordspoor berekent routes in je browser. Je routepunten en opgeslagen routes blijven in deze browser.</p>
+  <p>Je routepunten en opgeslagen routes blijven in deze browser. ‘Meer foto’s zoeken’ vraagt Wikimedia Commons om foto’s in enkele afgeronde gebieden langs je route.</p>
   <p><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap-bijdragers</a> · <a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener">ODbL 1.0</a></p>`);
 }
 
@@ -922,10 +1138,11 @@ function openSettings() {
 function setLayer(layer) {
   prefs.layer = layer; map.layer = layer; map.highlight = null; map.request();
   persist('preferences', prefs);
-  $('#layers span').textContent = layer === 'surface' ? 'Ondergrond' : 'Fietskaart';
+  $('#layers span').textContent = layer === 'surface' ? 'Gravelkaart' : 'Fietskaart';
   for (const button of $$('[data-layer]')) button.setAttribute('aria-pressed', button.dataset.layer === layer);
   $('#layer-chooser').hidden = true; $('#layers').setAttribute('aria-expanded', 'false');
-  renderResult();
+  for (const item of result.querySelectorAll('[data-surface]')) item.setAttribute('aria-pressed', false);
+  updateGravelLens();
 }
 
 for (const button of $$('[data-view]')) button.addEventListener('click', () => setView(button.dataset.view));
@@ -943,6 +1160,11 @@ for (const button of $$('[data-profile]')) button.addEventListener('click', () =
 for (const button of $$('[data-km]')) button.addEventListener('click', () => selectTarget(Number(button.dataset.km)));
 $('#target-distance').addEventListener('input', event => selectTarget(Number(event.target.value)));
 $('#quiet').addEventListener('change', event => { state.form.quiet = event.target.checked; invalidate(); });
+$('#gravel-lens-toggle')?.addEventListener('click', () => setLayer(prefs.layer === 'surface' ? 'bike' : 'surface'));
+$('#find-gravel')?.addEventListener('click', () => {
+  setLayer('surface');
+  setView('discover');
+});
 $('#add-stop').addEventListener('click', () => addStop());
 $('#suggest-via').addEventListener('click', () => {
   const section = $('#via-suggestions');
@@ -1015,7 +1237,7 @@ readGzip('./data/kaart.bin').then(data => {
   if (data.v !== 1) throw Error('Onbekende kaartversie');
   map.setData(data); state.mapReady = true;
   $('#map-loading').hidden = true;
-  if (state.view === 'discover') renderPresets();
+  if (state.view === 'discover') renderDiscovery();
   if (!$('#via-suggestions').hidden) renderViaSuggestions();
   startDefault();
 }).catch(error => loadError(error.message));

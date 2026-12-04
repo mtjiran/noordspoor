@@ -3,16 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f7f1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="theme-color" content="#fbfcfa">
+  <meta name="application-version" content="1.2.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://thumb.wikimedia.org https://upload.wikimedia.org https://commons.wikimedia.org; connect-src 'self' https://commons.wikimedia.org; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Noordspoor — Gravelrouteplanner</title>
-  <meta name="description" content="Plan en teken gravelroutes rond Groningen. Voeg via-punten toe, bekijk de ondergrond en exporteer als GPX.">
-  <meta name="robots" content="noindex">
-  <meta property="og:title" content="Noordspoor — Gravelrouteplanner">
-  <meta property="og:description" content="Teken je gravelrit, kies je via-punten en neem je route mee als GPX.">
   <link rel="icon" href="./noordspoor.png">
-  <link rel="stylesheet" href="./app.css">
-  <script type="module" src="./app.js"></script>
+  <link rel="stylesheet" href="./app.css?v=1.2.0">
+  <script type="module" src="./app.js?v=1.2.0"></script>
 </head>
 <body>
   <header class="topbar">
@@ -59,6 +56,15 @@
             </div>
           </section>
 
+          <section class="gravel-lens" aria-label="Gravel in de omgeving">
+            <button type="button" class="gravel-lens-toggle" id="gravel-lens-toggle" aria-pressed="false">
+              <span class="gravel-lens-icon" data-icon="gravel" aria-hidden="true"></span>
+              <span class="gravel-lens-copy"><strong>Gravelpaden op de kaart</strong><small id="gravel-lens-status">Kaartlaag uit</small></span>
+              <span class="switch" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="gravel-lens-find" id="find-gravel"><i data-icon="compass"></i> Vind gravel in de buurt<i data-icon="forward"></i></button>
+          </section>
+
           <section class="form-section drawing-section" id="drawing-section" aria-labelledby="drawing-title" hidden>
             <div class="section-heading"><h2 id="drawing-title">Tekenmethode</h2><span id="draw-count" class="draw-count"></span></div>
             <div class="segmented draw-tools" role="group" aria-label="Tekenmethode">
@@ -99,6 +105,10 @@
       <div id="discover" class="panel-view" hidden>
         <div class="sidebar-content">
           <div class="panel-heading"><div><div class="eyebrow">Groningen en omgeving</div><h1>Ontdekken</h1></div></div>
+          <section class="gravel-discovery" aria-labelledby="gravel-spots-title">
+            <h2 id="gravel-spots-title">Gravel in de buurt</h2>
+            <div id="gravel-spots"></div>
+          </section>
           <div id="presets" class="preset-list"></div>
         </div>
       </div>
@@ -111,31 +121,33 @@
       </div>
     </aside>
 
-    <main class="map-workspace" aria-label="Routekaart">
-      <canvas id="map" tabindex="0" aria-label="Fietskaart van Groningen. Gebruik de pijltjestoetsen om te verschuiven en plus en min om te zoomen."></canvas>
-      <div class="map-top">
-        <div class="layers">
-          <button type="button" class="floating-button" id="layers" aria-expanded="false" aria-controls="layer-chooser"><i data-icon="layers"></i><span>Fietskaart</span><i class="small-icon" data-icon="down"></i></button>
-          <div class="layer-chooser" id="layer-chooser" hidden>
-            <button type="button" data-layer="bike" aria-pressed="true"><i data-icon="layers"></i><span>Fietskaart</span></button>
-            <button type="button" data-layer="surface" aria-pressed="false"><i data-icon="gravel"></i><span>Ondergrond tonen</span></button>
+    <main class="map-workspace" aria-label="Kaart en routevoorstellen">
+      <div class="map-stage">
+        <canvas id="map" tabindex="0" aria-label="Fietskaart van Groningen. Gebruik de pijltjestoetsen om te verschuiven en plus en min om te zoomen."></canvas>
+        <div class="map-top">
+          <div class="layers">
+            <button type="button" class="floating-button" id="layers" aria-expanded="false" aria-controls="layer-chooser"><i data-icon="layers"></i><span>Fietskaart</span><i class="small-icon" data-icon="down"></i></button>
+            <div class="layer-chooser" id="layer-chooser" hidden>
+              <button type="button" data-layer="bike" aria-pressed="true"><i data-icon="layers"></i><span>Fietskaart</span></button>
+              <button type="button" data-layer="surface" aria-pressed="false"><i data-icon="gravel"></i><span>Ondergrond tonen</span></button>
+            </div>
+          </div>
+          <div id="pick-banner" class="pick-banner" hidden><i data-icon="crosshair"></i><span></span><button class="icon-button" id="cancel-pick" type="button" aria-label="Kaartkeuze annuleren"><i data-icon="close"></i></button></div>
+          <div id="draw-map-tools" class="draw-map-tools" hidden>
+            <button type="button" id="draw-pan" class="floating-button" aria-pressed="false" title="Kaart verschuiven (Shift+slepen)"><i data-icon="hand"></i><span>Kaart verschuiven</span></button>
           </div>
         </div>
-        <div id="pick-banner" class="pick-banner" hidden><i data-icon="crosshair"></i><span></span><button class="icon-button" id="cancel-pick" type="button" aria-label="Kaartkeuze annuleren"><i data-icon="close"></i></button></div>
-        <div id="draw-map-tools" class="draw-map-tools" hidden>
-          <button type="button" id="draw-pan" class="floating-button" aria-pressed="false" title="Kaart verschuiven (Shift+slepen)"><i data-icon="hand"></i><span>Kaart verschuiven</span></button>
+        <div class="map-buttons" aria-label="Kaartbediening">
+          <div class="north" aria-label="Noorden"><span>N</span><i data-icon="north"></i></div>
+          <div class="zoom-controls"><button id="zoom-in" type="button" aria-label="Inzoomen" title="Inzoomen"><i data-icon="plus"></i></button><button id="zoom-out" type="button" aria-label="Uitzoomen" title="Uitzoomen"><i data-icon="minus"></i></button></div>
+          <button id="fit-map" class="map-tool" type="button" aria-label="Route in beeld" title="Route in beeld"><i data-icon="fit"></i></button>
         </div>
+        <div class="map-popup" id="map-popup" hidden></div>
+        <div class="map-loading" id="map-loading" role="status"><span class="spinner"></span> Fietskaart laden…</div>
+        <div class="map-credits"><div id="map-scale" class="map-scale"></div><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap-bijdragers</a></div>
+        <div id="toast" class="toast" role="status" hidden></div>
       </div>
-      <div class="map-buttons" aria-label="Kaartbediening">
-        <div class="north" aria-label="Noorden"><span>N</span><i data-icon="north"></i></div>
-        <div class="zoom-controls"><button id="zoom-in" type="button" aria-label="Inzoomen" title="Inzoomen"><i data-icon="plus"></i></button><button id="zoom-out" type="button" aria-label="Uitzoomen" title="Uitzoomen"><i data-icon="minus"></i></button></div>
-        <button id="fit-map" class="map-tool" type="button" aria-label="Route in beeld" title="Route in beeld"><i data-icon="fit"></i></button>
-      </div>
-      <div class="map-popup" id="map-popup" hidden></div>
-      <div class="map-loading" id="map-loading" role="status"><span class="spinner"></span> Fietskaart laden…</div>
-      <div class="result" id="result" hidden></div>
-      <div class="map-credits"><div id="map-scale" class="map-scale"></div><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap-bijdragers</a></div>
-      <div id="toast" class="toast" role="status" hidden></div>
+      <section class="result" id="result" aria-label="Routevoorstellen en routedetails" hidden></section>
     </main>
   </div>
 
